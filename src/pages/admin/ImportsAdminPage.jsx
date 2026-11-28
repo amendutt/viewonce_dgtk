@@ -3,12 +3,13 @@ import { motion } from "framer-motion";
 import { Upload, CheckCircle, AlertCircle, FileSpreadsheet } from "lucide-react";
 import { importsApi, exportsApi } from "../../api/resources";
 import { downloadBlob } from "../../api/hooks";
+import * as XLSX from "xlsx";
 
 const importTypes = [
   {
     id: "salesOrders",
     label: "Sales Orders",
-    description: "Import bulk sales orders from Excel/CSV. Required columns: party, item, qty, unit, rate, payment_mode, agent_name, firm, branch.",
+    description: "Import bulk sales orders from Excel/CSV. Columns: Order #, Date, Salesman, Party, GSTIN, Firm, Branch, Vertical, Payment Mode, Total, Advance, Outstanding, Status.",
     color: "brand",
     apiFn: (fd) => importsApi.salesOrders(fd),
     templateFn: (p) => exportsApi.dailySales(p),
@@ -53,9 +54,18 @@ export default function ImportsAdminPage() {
     const fd = new FormData(); fd.append("file", file);
     try {
       const res = await importType.apiFn(fd);
-      const data = res?.data;
-      const count = data?.inserted || data?.count || data?.data?.length || "";
-      setStatus(importType.id, "success", `Import successful${count ? ` — ${count} records processed` : ""}`);
+      const data = res?.data?.data || res?.data;
+      const imported = data?.imported ?? data?.inserted ?? data?.count ?? 0;
+      const skipped = data?.skipped ?? 0;
+      const errorMsg = data?.errors?.length ? ` (${data.errors[0]})` : "";
+
+      if (imported === 0 && skipped > 0) {
+        setStatus(importType.id, "error", `All ${skipped} records were skipped${errorMsg}. Please verify column headers and data.`);
+      } else if (skipped > 0) {
+        setStatus(importType.id, "warning", `Imported ${imported} records, ${skipped} skipped.`);
+      } else {
+        setStatus(importType.id, "success", `Import successful — ${imported} records processed.`);
+      }
     } catch (err) {
       setStatus(importType.id, "error", err?.response?.data?.message || "Import failed. Check file format.");
     } finally {
@@ -66,6 +76,23 @@ export default function ImportsAdminPage() {
 
   const handleDownloadTemplate = async (importType) => {
     try {
+      if (importType.id === "salesOrders") {
+        const headers = [
+          "Order #", "Date", "Salesman", "Party", "GSTIN", "Firm", "Branch", "Vertical", "Payment Mode", "Total", "Advance", "Outstanding", "Status"
+        ];
+        const sampleRow = [
+          "123", "2026-11-26", "ABID RAZA", "REHMATI TYRES", "09GYVPR9254Q1ZP", "NEW DHAMRESHWARI TYRES", "New Dharmeshwari Tyres (NDT)", "TYRE", "ONLINE", 500000, 50000, 450000, "PENDING"
+        ];
+        const ws = XLSX.utils.aoa_to_sheet([headers, sampleRow]);
+        ws["!cols"] = [
+          { wch: 12 }, { wch: 14 }, { wch: 18 }, { wch: 24 }, { wch: 20 }, { wch: 24 }, { wch: 26 }, { wch: 14 }, { wch: 16 }, { wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 12 }
+        ];
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, "Sales Orders Template");
+        XLSX.writeFile(wb, "sales-orders-template.xlsx");
+        return;
+      }
+
       const res = await importType.templateFn({});
       downloadBlob(res, importType.templateFile);
     } catch (e) {
