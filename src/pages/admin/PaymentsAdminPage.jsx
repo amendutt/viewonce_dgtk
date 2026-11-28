@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useMemo } from "react";
 import { motion } from "framer-motion";
 import { RefreshCw, Filter, Download } from "lucide-react";
 import { Panel, Input, Select } from "../../components/ui/index.jsx";
@@ -32,21 +32,6 @@ const formatDate = (dateStr) => {
   }
 };
 
-// Format Pay Method nicely
-const formatPayMethod = (method) => {
-  if (!method) return "—";
-  const lower = method.toLowerCase();
-  if (lower === "cheque_online_upi_bank") return "UPI/Bank/Cheque";
-  if (lower === "cash") return "Cash";
-  if (lower === "cheque") return "Cheque";
-  return method
-    .replace(/_/g, " ")
-    .toLowerCase()
-    .split(" ")
-    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
-    .join(" ");
-};
-
 // Format amount to Indian standards with 2 decimal places
 const formatAmount = (val) => {
   const num = Number(val);
@@ -60,6 +45,7 @@ const formatAmount = (val) => {
 export default function PaymentsAdminPage() {
   const [firmId, setFirmId] = useState("");
   const [agentId, setAgentId] = useState("");
+  const [orderType, setOrderType] = useState(""); // "" = All, "sales" = Sales Orders, "purchase" = Purchase Orders
   const [fromDate, setFromDate] = useState(monthStart);
   const [toDate, setToDate] = useState(today);
 
@@ -75,12 +61,83 @@ export default function PaymentsAdminPage() {
     return p;
   };
 
-  const { data, loading, refetch } = useApi(() => reportsApi.collectionDetailed(buildParams()), [firmId, agentId, fromDate, toDate]);
-  
-  const rows = data?.rows || [];
-  const summary = data?.summary || { total_cash: 0, total_ac: 0, grand_total: 0 };
+  const { data, loading, refetch } = useApi(
+    () => reportsApi.collectionDetailed(buildParams()),
+    [firmId, agentId, fromDate, toDate]
+  );
 
-  const firmOptions = [{ label: "All Firms", value: "" }, ...firms.map((f) => ({ label: f.name, value: String(f.id) }))];
+  const rawRows = data?.rows || [];
+
+  // Filter out any records where no payment has been collected/received (Paid <= 0)
+  // and format fields to match: Order # | Vendor / Party | GSTIN | Date | Total | Paid | Outstanding | Firm
+  const rows = useMemo(() => {
+    return rawRows
+      .map((row, idx) => {
+        const paidVal = Number(
+          row.paid != null
+            ? row.paid
+            : Number(row.cash || 0) + Number(row.ac_amount || 0)
+        );
+        const totalVal = Number(row.total != null ? row.total : paidVal);
+        const outstandingVal = Number(
+          row.outstanding != null
+            ? row.outstanding
+            : Math.max(0, totalVal - paidVal)
+        );
+        const orderNum =
+          row.order_number ||
+          (row.order_type === "Purchase"
+            ? `PO-${String(idx + 1).padStart(4, "0")}`
+            : `SO-${String(idx + 1).padStart(4, "0")}`);
+        const vendorOrParty = row.vendor || row.party_name || "—";
+        const gstin = row.gstin || row.vendor_gstin || "";
+        const firmName = row.firm || row.firm_name || "—";
+        const dateVal = row.date || row.collection_date || row.order_date;
+
+        return {
+          ...row,
+          order_number: orderNum,
+          vendor: vendorOrParty,
+          party_name: vendorOrParty,
+          gstin: gstin,
+          date: dateVal,
+          total: totalVal,
+          paid: paidVal,
+          outstanding: outstandingVal,
+          firm: firmName,
+          order_type: row.order_type || (orderNum.startsWith("PO-") ? "Purchase" : "Sales"),
+        };
+      })
+      .filter((row) => {
+        // Only display records whose payment is collected or received (Paid > 0)
+        if (Number(row.paid || 0) <= 0) return false;
+        if (orderType === "sales" && row.order_type === "Purchase") return false;
+        if (orderType === "purchase" && row.order_type === "Sales") return false;
+        return true;
+      });
+  }, [rawRows, orderType]);
+
+  // Dynamic summary calculated strictly from collected payments
+  const summary = useMemo(() => {
+    let totalPaid = 0;
+    let totalOutstanding = 0;
+    let totalOrderValue = 0;
+    rows.forEach((r) => {
+      totalPaid += Number(r.paid || 0);
+      totalOutstanding += Number(r.outstanding || 0);
+      totalOrderValue += Number(r.total || 0);
+    });
+    return {
+      total_paid: totalPaid,
+      total_outstanding: totalOutstanding,
+      total_order_value: totalOrderValue,
+    };
+  }, [rows]);
+
+  const firmOptions = [
+    { label: "All Firms", value: "" },
+    ...firms.map((f) => ({ label: f.name, value: String(f.id) })),
+  ];
   const agentOptions = [
     { label: "All Sales Persons", value: "" },
     ...agents.map((a) => ({
@@ -88,109 +145,145 @@ export default function PaymentsAdminPage() {
       value: String(a.id),
     })),
   ];
+  const orderTypeOptions = [
+    { label: "All Orders", value: "" },
+    { label: "Sales Orders", value: "sales" },
+    { label: "Purchase Orders", value: "purchase" },
+  ];
 
   const exportToExcel = () => {
-    const selectedFirm = firms.find(f => String(f.id) === String(firmId));
-    const selectedAgent = agents.find(a => String(a.id) === String(agentId));
-    
-    let titleParts = [];
-    if (selectedFirm) titleParts.push(selectedFirm.name.toUpperCase());
-    if (selectedAgent) titleParts.push((selectedAgent.User?.name || selectedAgent.name || "").toUpperCase());
-    
-    const titleText = titleParts.length > 0
-      ? `(DAILY COLLECTION (${titleParts.join(" - ")}) REPORT NO.1)`
-      : `(DAILY COLLECTION REPORT NO.1)`;
+    const selectedFirm = firms.find((f) => String(f.id) === String(firmId));
+    const selectedAgent = agents.find((a) => String(a.id) === String(agentId));
 
-    const headerRow = ["SN", "DATE", "DSR NAME", "PARTY NAME", "AREA", "CASH", "A/C", "PAY METHOD", "TOTAL"];
-    
+    // Headers exactly as attached Excel format:
+    // Order # | Vendor | GSTIN | Date | Total | Paid | Outstanding | Firm
+    const headerRow = [
+      "Order #",
+      "Vendor",
+      "GSTIN",
+      "Date",
+      "Total",
+      "Paid",
+      "Outstanding",
+      "Firm",
+    ];
+
     const sheetData = [];
-    sheetData.push([titleText]);
     sheetData.push(headerRow);
-    
-    rows.forEach((row, idx) => {
-      const cashVal = row.cash ? Number(row.cash) : "";
-      const acVal = row.ac_amount ? Number(row.ac_amount) : "";
-      const totalVal = Number(row.total || (Number(row.cash || 0) + Number(row.ac_amount || 0)));
-      
+
+    rows.forEach((row) => {
       const rowData = [
-        idx + 1,
+        row.order_number || "-",
+        row.vendor || row.party_name || "—",
+        row.gstin || "",
         formatDate(row.date),
-        row.dsr_name || "—",
-        row.party_name || "—",
-        row.area || "—",
-        cashVal,
-        acVal,
-        formatPayMethod(row.pay_method),
-        totalVal
+        Number(row.total || 0),
+        Number(row.paid || 0),
+        Number(row.outstanding || 0),
+        row.firm || "",
       ];
-      
-      if (idx === 0) {
-        rowData.push(
-          "CASH",
-          Number(summary.total_cash || 0),
-          "A/C",
-          Number(summary.total_ac || 0),
-          "TOTAL",
-          Number(summary.grand_total || 0)
-        );
-      }
-      
       sheetData.push(rowData);
     });
-    
+
+    // Summary totals row
+    sheetData.push([
+      "TOTAL",
+      "",
+      "",
+      "",
+      Number(summary.total_order_value || 0),
+      Number(summary.total_paid || 0),
+      Number(summary.total_outstanding || 0),
+      "",
+    ]);
+
     const worksheet = XLSX.utils.aoa_to_sheet(sheetData);
-    
-    worksheet["!merges"] = [
-      { s: { r: 0, c: 0 }, e: { r: 0, c: 8 } }
+
+    // Set column widths matching Excel format
+    worksheet["!cols"] = [
+      { wch: 22 }, // Order #
+      { wch: 32 }, // Vendor
+      { wch: 18 }, // GSTIN
+      { wch: 14 }, // Date
+      { wch: 16 }, // Total
+      { wch: 14 }, // Paid
+      { wch: 16 }, // Outstanding
+      { wch: 30 }, // Firm
     ];
-    
+
     const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "Daily Collection");
-    const fileSuffix = selectedAgent ? `-${selectedAgent.User?.name || selectedAgent.name}` : "";
-    XLSX.writeFile(workbook, `daily-collection-detailed-${fromDate}-to-${toDate}${fileSuffix}.xlsx`);
+    XLSX.utils.book_append_sheet(workbook, worksheet, "Payment Records");
+    const fileSuffix = selectedAgent
+      ? `-${selectedAgent.User?.name || selectedAgent.name}`
+      : selectedFirm
+      ? `-${selectedFirm.name}`
+      : "";
+    XLSX.writeFile(
+      workbook,
+      `payment-records-${fromDate}-to-${toDate}${fileSuffix}.xlsx`
+    );
   };
 
   return (
     <div className="space-y-6">
       <motion.div initial={{ y: -10, opacity: 0 }} animate={{ y: 0, opacity: 1 }}>
-        <p className="text-xs font-bold uppercase tracking-widest text-emerald-600 mb-1">Admin</p>
-        <h1 className="font-display font-bold text-2xl text-slate-900">Payment Records</h1>
-        <p className="text-sm text-slate-500 mt-0.5">All collected payments and outstanding recoveries</p>
+        <p className="text-xs font-bold uppercase tracking-widest text-emerald-600 mb-1">
+          Admin
+        </p>
+        <h1 className="font-display font-bold text-2xl text-slate-900">
+          Payment Records
+        </h1>
+        <p className="text-sm text-slate-500 mt-0.5">
+          All collected payments and outstanding recoveries (orders with received payment)
+        </p>
       </motion.div>
 
       <div className="card-lg">
-        <p className="text-xs font-bold uppercase tracking-widest text-slate-400 mb-4 flex items-center gap-2"><Filter size={12} /> Filters</p>
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 items-end">
+        <p className="text-xs font-bold uppercase tracking-widest text-slate-400 mb-4 flex items-center gap-2">
+          <Filter size={12} /> Filters
+        </p>
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 items-end">
           <Input label="From Date" type="date" value={fromDate} onChange={setFromDate} />
           <Input label="To Date" type="date" value={toDate} onChange={setToDate} />
           <Select label="Firm" value={firmId} options={firmOptions} onChange={setFirmId} />
           <Select label="Sales Person" value={agentId} options={agentOptions} onChange={setAgentId} />
+          <Select label="Order Type" value={orderType} options={orderTypeOptions} onChange={setOrderType} />
           <button onClick={refetch} disabled={loading} className="btn-secondary h-11 justify-center">
             <RefreshCw size={14} className={loading ? "animate-spin" : ""} /> Refresh
           </button>
         </div>
       </div>
 
-      {data?.summary && (
-        <div className="grid gap-4 sm:grid-cols-3">
-          <div className="card bg-emerald-50 border border-emerald-100 shadow-sm">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-600">Total Cash Collection</p>
-            <p className="text-2xl font-display font-bold text-emerald-700 mt-1">{formatAmount(summary.total_cash)}</p>
-          </div>
-          <div className="card bg-blue-50 border border-blue-100 shadow-sm">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-blue-600">Total Bank/UPI/Cheque (A/C) Collection</p>
-            <p className="text-2xl font-display font-bold text-blue-700 mt-1">{formatAmount(summary.total_ac)}</p>
-          </div>
-          <div className="card bg-brand-50 border border-brand-100 shadow-sm">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-brand-600">Grand Total Collection</p>
-            <p className="text-2xl font-display font-bold text-brand-700 mt-1">{formatAmount(summary.grand_total)}</p>
-          </div>
+      <div className="grid gap-4 sm:grid-cols-3">
+        <div className="card bg-emerald-50 border border-emerald-100 shadow-sm">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-600">
+            Total Paid / Collected
+          </p>
+          <p className="text-2xl font-display font-bold text-emerald-700 mt-1">
+            {formatAmount(summary.total_paid)}
+          </p>
         </div>
-      )}
+        <div className="card bg-rose-50 border border-rose-100 shadow-sm">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-rose-600">
+            Total Outstanding
+          </p>
+          <p className="text-2xl font-display font-bold text-rose-700 mt-1">
+            {formatAmount(summary.total_outstanding)}
+          </p>
+        </div>
+        <div className="card bg-brand-50 border border-brand-100 shadow-sm">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-brand-600">
+            Total Order Value
+          </p>
+          <p className="text-2xl font-display font-bold text-brand-700 mt-1">
+            {formatAmount(summary.total_order_value)}
+          </p>
+        </div>
+      </div>
 
-      <Panel 
-        title="All Payments" 
-        subtitle={`${rows.length} records`}
+      <Panel
+        title="Payment Records"
+        subtitle={`${rows.length} collected records`}
         action={
           rows.length > 0 && (
             <button
@@ -204,55 +297,59 @@ export default function PaymentsAdminPage() {
         }
       >
         {loading ? (
-          <div className="py-10 text-center"><div className="h-6 w-6 border-2 border-brand-600 border-t-transparent rounded-full animate-spin mx-auto" /></div>
+          <div className="py-10 text-center">
+            <div className="h-6 w-6 border-2 border-brand-600 border-t-transparent rounded-full animate-spin mx-auto" />
+          </div>
         ) : rows.length === 0 ? (
-          <p className="py-8 text-center text-sm text-slate-400">No payment records for selected range.</p>
+          <p className="py-8 text-center text-sm text-slate-400">
+            No collected payment records for selected range.
+          </p>
         ) : (
           <div className="table-container">
             <table className="data-table">
               <thead>
                 <tr>
-                  <th className="text-left w-16">SN</th>
-                  <th className="text-left w-28">DATE</th>
-                  <th className="text-left">DSR NAME</th>
-                  <th className="text-left">PARTY NAME</th>
-                  <th className="text-left">AREA</th>
-                  <th className="text-right w-32">CASH</th>
-                  <th className="text-right w-32">A/C</th>
-                  <th className="text-left w-36">PAY METHOD</th>
-                  <th className="text-right w-32">TOTAL</th>
+                  <th className="text-left w-44">Order #</th>
+                  <th className="text-left">Vendor</th>
+                  <th className="text-left w-36">GSTIN</th>
+                  <th className="text-left w-28">Date</th>
+                  <th className="text-right w-32">Total</th>
+                  <th className="text-right w-32">Paid</th>
+                  <th className="text-right w-32">Outstanding</th>
+                  <th className="text-left w-48">Firm</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-50 bg-white">
                 {rows.map((row, index) => {
-                  const cashVal = row.cash ? Number(row.cash) : 0;
-                  const acVal = row.ac_amount ? Number(row.ac_amount) : 0;
-                  const totalVal = row.total ? Number(row.total) : (cashVal + acVal);
+                  const totalVal = Number(row.total || 0);
+                  const paidVal = Number(row.paid || 0);
+                  const outstandingVal = Number(row.outstanding || 0);
 
                   return (
-                    <tr key={row.id || index}>
-                      <td className="text-left font-semibold text-slate-500">{index + 1}</td>
-                      <td className="text-left whitespace-nowrap">{formatDate(row.date)}</td>
-                      <td className="text-left font-bold text-slate-800">{row.dsr_name || "—"}</td>
-                      <td className="text-left">{row.party_name || "—"}</td>
-                      <td className="text-left text-slate-500">{row.area || "—"}</td>
-                      <td className="text-right font-mono text-emerald-600 font-semibold">
-                        {cashVal > 0 ? formatAmount(cashVal) : "—"}
+                    <tr key={row.id || row.order_number || index}>
+                      <td className="text-left font-mono font-semibold text-brand-700 text-xs whitespace-nowrap">
+                        {row.order_number || "—"}
                       </td>
-                      <td className="text-right font-mono text-blue-600 font-semibold">
-                        {acVal > 0 ? formatAmount(acVal) : "—"}
+                      <td className="text-left font-medium text-slate-800">
+                        {row.vendor || row.party_name || "—"}
                       </td>
-                      <td className="text-left">
-                        {row.pay_method ? (
-                          <span className="badge badge-brand">
-                            {formatPayMethod(row.pay_method)}
-                          </span>
-                        ) : (
-                          "—"
-                        )}
+                      <td className="text-left font-mono text-xs text-slate-500">
+                        {row.gstin || "—"}
                       </td>
-                      <td className="text-right font-mono font-bold text-brand-700">
-                        {totalVal > 0 ? formatAmount(totalVal) : "—"}
+                      <td className="text-left whitespace-nowrap text-xs text-slate-600">
+                        {formatDate(row.date)}
+                      </td>
+                      <td className="text-right font-mono font-semibold text-slate-800">
+                        {formatAmount(totalVal)}
+                      </td>
+                      <td className="text-right font-mono font-semibold text-emerald-600">
+                        {formatAmount(paidVal)}
+                      </td>
+                      <td className="text-right font-mono font-semibold text-rose-600">
+                        {formatAmount(outstandingVal)}
+                      </td>
+                      <td className="text-left text-xs text-slate-600 whitespace-nowrap">
+                        {row.firm || "—"}
                       </td>
                     </tr>
                   );
