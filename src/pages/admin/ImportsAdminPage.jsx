@@ -18,7 +18,7 @@ const importTypes = [
   {
     id: "purchases",
     label: "Purchase Orders",
-    description: "Import purchase invoices. Required columns: vendor, invoice_no, firm, branch, item, qty, unit, rate, total_amount.",
+    description: "Import purchase invoices. Required columns: Order #, Vendor, GSTIN, Date, Total, Paid, Outstanding, Firm.",
     color: "violet",
     apiFn: (fd) => importsApi.purchases(fd),
     templateFn: (p) => exportsApi.purchaseOutstanding(p),
@@ -90,6 +90,25 @@ export default function ImportsAdminPage() {
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, "Sales Orders Template");
         XLSX.writeFile(wb, "sales-orders-template.xlsx");
+        return;
+      }
+
+      if (importType.id === "purchases") {
+        const headers = [
+          "Order #", "Vendor", "GSTIN", "Date", "Total", "Paid", "Outstanding", "Firm"
+        ];
+        const sampleRows = [
+          ["PO-MS2VE6A6-S1FY", "rohit enterprises", "", "2026-07-27", 179000.00, 0.00, 179000.00, "DHARMESHWARI GORUP OF BUSINESS"],
+          ["PO-MQJSH09E-2ZNN", "Havells India Limited", "09HIL5678I4Z6", "2026-05-06", 94359.00, 62577.80, 31781.20, "NEW DHARMESH WARI TYRE"],
+          ["PO-MREUEMV1-W594", "ABID ENTERPRISES", "", "2026-11-26", 50000.00, 25000.00, 25000.00, "NDT"]
+        ];
+        const ws = XLSX.utils.aoa_to_sheet([headers, ...sampleRows]);
+        ws["!cols"] = [
+          { wch: 20 }, { wch: 28 }, { wch: 18 }, { wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 14 }, { wch: 32 }
+        ];
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, "Purchase Orders Template");
+        XLSX.writeFile(wb, "purchase-orders-template.xlsx");
         return;
       }
 
