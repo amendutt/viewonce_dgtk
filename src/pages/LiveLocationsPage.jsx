@@ -2,7 +2,7 @@
 import { motion } from "framer-motion";
 import {
   Battery, MapPin, Navigation, Phone, RefreshCw,
-  Signal, Clock, Calendar, Filter, Map, Globe, Power,
+  Signal, Clock, Calendar, Filter, Map as MapIcon, Globe, Power,
 } from "lucide-react";
 import L from "leaflet";
 import { verticalColors } from "../data/constants";
@@ -387,7 +387,7 @@ function AgentMap({ agents, selected, onSelect, mapType, setMapType }) {
               : "text-slate-600 hover:text-slate-900 hover:bg-slate-50"
           }`}
         >
-          <Map size={13} />
+          <MapIcon size={13} />
           <span>Street</span>
         </button>
         <button
