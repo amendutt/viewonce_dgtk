@@ -6,7 +6,7 @@ import { reportsApi, exportsApi, branchesApi, agentsApi } from "../../api/resour
 import { useApi, downloadBlob } from "../../api/hooks";
 import { useApp } from "../../context/AppContext";
 
-const today = new Date().toISOString().slice(0, 10);
+const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
 
 export default function SalesmanActivityAdminPage() {
   const { firms } = useApp();

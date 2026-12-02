@@ -174,6 +174,7 @@ function popupHtml(agent) {
           ⏱ Login time: ${formatLoginTime(agent)} ${agent.logoutTime ? `<span style="color:#64748b;font-weight:400;margin-left:4px;">(${agent.logoutTime})</span>` : ''}
         </div>
         ${agent.workingHours && agent.workingHours !== '0h 0m' ? `<div style="font-size:11px;color:#4f46e5;font-weight:600;">⏳ Working: ${agent.workingHours}</div>` : ""}
+        ${lastTime ? `<div style="font-size:10.5px;color:#64748b;font-weight:500;">🛰 Last GPS: ${lastTime}${agent.accuracy != null ? ` (±${Math.round(agent.accuracy)}m)` : ""}</div>` : ""}
       </div>
     </div>`;
 }
@@ -415,7 +416,7 @@ export default function LiveLocationsPage() {
     () => locationApi.live(selectedFirmId ? { firm_id: selectedFirmId } : {}),
     [selectedFirmId]
   );
-  const { data: agentsData,  loading: agentsLoading, refetch: refetchAgents } = useApi(() => agentsApi.list({ limit: 100 }), []);
+  const { data: agentsData,  loading: agentsLoading, refetch: refetchAgents } = useApi(() => agentsApi.list({}), []);
   const { data: verticalsData }                                              = useApi(() => verticalsApi.list(), []);
 
   const [timeLeft, setTimeLeft] = useState(30);
@@ -423,17 +424,18 @@ export default function LiveLocationsPage() {
   // Auto-refresh live locations every 30 seconds
   useEffect(() => {
     const timer = setInterval(() => {
-      setTimeLeft((prev) => {
-        if (prev <= 1) {
-          refetchLive();
-          return 30;
-        }
-        return prev - 1;
-      });
+      setTimeLeft((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [refetchLive]);
+  }, []);
+
+  useEffect(() => {
+    if (timeLeft === 0) {
+      refetchLive();
+      setTimeLeft(30);
+    }
+  }, [timeLeft, refetchLive]);
 
   const handleManualRefresh = () => {
     refetchLive();
@@ -503,8 +505,6 @@ export default function LiveLocationsPage() {
       (l) => String(l.agent_id) === String(agent.id) || String(l.id) === String(agent.id)
     );
     const resolvedVertical = verticals.find((v) => Number(v.id) === Number(agent.vertical_id))?.name;
-    const resolvedArea = resolvedAreas[agent.id] || "";
-    const rawLoc = live?.address || live?.location || agent.location;
     const parsedLat = live?.latitude !== undefined && live?.latitude !== null
       ? Number(live.latitude)
       : (live?.lat !== undefined ? Number(live.lat) : (agent.lat !== undefined ? Number(agent.lat) : null));
@@ -512,6 +512,9 @@ export default function LiveLocationsPage() {
       ? Number(live.longitude)
       : (live?.lng !== undefined ? Number(live.lng) : (agent.lng !== undefined ? Number(agent.lng) : null));
     const hasCoords = isValidLatLng(parsedLat, parsedLng);
+    const coordKey = hasCoords ? `${agent.id}:${parsedLat.toFixed(3)},${parsedLng.toFixed(3)}` : null;
+    const resolvedArea = (coordKey && resolvedAreas[coordKey]) || "";
+    const rawLoc = live?.address || live?.location || agent.location;
 
     return {
       ...agent,
@@ -520,6 +523,7 @@ export default function LiveLocationsPage() {
       lat:           hasCoords ? parsedLat : null,
       lng:           hasCoords ? parsedLng : null,
       hasValidLocation: hasCoords,
+      accuracy:      live?.accuracy != null ? Number(live.accuracy) : null,
       location:      rawLoc && rawLoc !== "Unknown" ? rawLoc : (resolvedArea || "Unknown"),
       areaName:      live?.area_name || agent.area_name || resolvedArea || "",
       battery:       Number(live?.battery || agent.battery || 0),
@@ -534,22 +538,25 @@ export default function LiveLocationsPage() {
     };
   });
 
-  // Automatically reverse-geocode missing area names for agents
+  // Automatically reverse-geocode missing area names for agents (keyed by rounded coords so moving updates area)
   useEffect(() => {
     mergedAgents.forEach((agent) => {
       const live = liveLocations.find(
         (l) => String(l.agent_id) === String(agent.id) || String(l.id) === String(agent.id)
       );
-      const lat = Number(live?.latitude || live?.lat || agent.lat);
-      const lng = Number(live?.longitude || live?.lng || agent.lng);
+      const lat = Number(live?.latitude ?? live?.lat ?? agent.lat);
+      const lng = Number(live?.longitude ?? live?.lng ?? agent.lng);
       const hasArea = live?.area_name || agent.area_name;
 
-      if (!hasArea && !resolvedAreas[agent.id] && isValidLatLng(lat, lng)) {
-        getExactAreaName(lat, lng).then((name) => {
-          if (name) {
-            setResolvedAreas((prev) => (prev[agent.id] === name ? prev : { ...prev, [agent.id]: name }));
-          }
-        });
+      if (!hasArea && isValidLatLng(lat, lng)) {
+        const coordKey = `${agent.id}:${lat.toFixed(3)},${lng.toFixed(3)}`;
+        if (!resolvedAreas[coordKey]) {
+          getExactAreaName(lat, lng).then((name) => {
+            if (name) {
+              setResolvedAreas((prev) => (prev[coordKey] === name ? prev : { ...prev, [coordKey]: name }));
+            }
+          });
+        }
       }
     });
   }, [agentsData, liveData, selectedFirmId]);
@@ -840,6 +847,12 @@ export default function LiveLocationsPage() {
                   <div className="flex items-center gap-1 text-indigo-600">
                     <Clock size={10} className="shrink-0" />
                     <span>Working: {agent.workingHours}</span>
+                  </div>
+                )}
+                {agent.loggedAt && (
+                  <div className="flex items-center gap-1 text-slate-400">
+                    <Signal size={10} className="shrink-0" />
+                    <span>Last GPS: {fmtTime(agent.loggedAt)}</span>
                   </div>
                 )}
               </div>
