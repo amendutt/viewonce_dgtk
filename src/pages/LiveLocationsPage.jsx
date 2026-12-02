@@ -160,7 +160,7 @@ function popupHtml(agent) {
           <span>🔋</span>${agent.battery}%
         </div>
         <div style="display:flex;align-items:center;gap:6px;font-size:11px;color:#475569;font-weight:500;">
-          <span style="color:#6366f1;">📍</span>${agent.lat.toFixed(5)}, ${agent.lng.toFixed(5)}
+          <span style="color:#6366f1;">📍</span>${agent.hasValidLocation && agent.lat != null ? `${Number(agent.lat).toFixed(5)}, ${Number(agent.lng).toFixed(5)}` : "No GPS signal"}
         </div>
         ${agent.location ? `
         <div style="display:flex;align-items:center;gap:6px;font-size:11px;color:#475569;font-weight:500;grid-column: span 2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
@@ -178,16 +178,36 @@ function popupHtml(agent) {
     </div>`;
 }
 
+// ─── Coordinate validator ───────────────────────────────────────────────────
+const isValidLatLng = (lat, lng) => {
+  const nLat = Number(lat);
+  const nLng = Number(lng);
+  return (
+    !isNaN(nLat) &&
+    !isNaN(nLng) &&
+    isFinite(nLat) &&
+    isFinite(nLng) &&
+    nLat !== 0 &&
+    nLng !== 0 &&
+    nLat >= -90 &&
+    nLat <= 90 &&
+    nLng >= -180 &&
+    nLng <= 180
+  );
+};
+
 // ─── Map component (raw Leaflet, no react-leaflet) ────────────────────────────
 function AgentMap({ agents, selected, onSelect, mapType, setMapType }) {
-  const mapRef         = useRef(null);
-  const leafletRef     = useRef(null);
-  const markersRef     = useRef({});
-  const placesLayerRef = useRef(null);
-  const initialised    = useRef(false);
-  const tileLayerRef   = useRef(null);
+  const mapRef             = useRef(null);
+  const leafletRef         = useRef(null);
+  const markersRef         = useRef({});
+  const placesLayerRef     = useRef(null);
+  const initialised        = useRef(false);
+  const tileLayerRef       = useRef(null);
+  const hasAutoCenteredRef = useRef(false);
+
   // Store onSelect in a ref so click handlers always call the latest version
-  const onSelectRef    = useRef(onSelect);
+  const onSelectRef        = useRef(onSelect);
   useEffect(() => { onSelectRef.current = onSelect; }, [onSelect]);
 
   // Init map once
@@ -195,10 +215,8 @@ function AgentMap({ agents, selected, onSelect, mapType, setMapType }) {
     if (initialised.current || !mapRef.current) return;
     initialised.current = true;
 
-    const center = (() => {
-      const first = agents.find((a) => a.status === "Live") || agents[0];
-      return first ? [first.lat, first.lng] : [26.846, 80.946];
-    })();
+    const firstValid = agents.find((a) => (a.status === "Live" || a.hasValidLocation) && isValidLatLng(a.lat, a.lng));
+    const center = firstValid ? [firstValid.lat, firstValid.lng] : [26.846, 80.946];
 
     const map = L.map(mapRef.current, {
       center,
@@ -224,7 +242,6 @@ function AgentMap({ agents, selected, onSelect, mapType, setMapType }) {
     // Layer group for nearby famous areas and landmarks
     const placesLayer = L.layerGroup().addTo(map);
     placesLayerRef.current = placesLayer;
-
 
     L.control.zoom({ position: "bottomright" }).addTo(map);
 
@@ -265,8 +282,19 @@ function AgentMap({ agents, selected, onSelect, mapType, setMapType }) {
 
     nextLayer.addTo(map);
     tileLayerRef.current = nextLayer;
-
   }, [mapType]);
+
+  // Auto-center / fit bounds once valid agents appear
+  useEffect(() => {
+    const map = leafletRef.current;
+    if (!map || hasAutoCenteredRef.current) return;
+    const validAgents = agents.filter((a) => isValidLatLng(a.lat, a.lng));
+    if (validAgents.length > 0) {
+      const bounds = L.latLngBounds(validAgents.map((a) => [a.lat, a.lng]));
+      map.fitBounds(bounds, { padding: [50, 50], maxZoom: 15 });
+      hasAutoCenteredRef.current = true;
+    }
+  }, [agents]);
 
   // Load and render nearby famous area names
   useEffect(() => {
@@ -274,8 +302,8 @@ function AgentMap({ agents, selected, onSelect, mapType, setMapType }) {
     const placesLayer = placesLayerRef.current;
     if (!map || !placesLayer || agents.length === 0) return;
 
-    const centerAgent = selected || agents.find((a) => a.status === "Live") || agents[0];
-    if (!centerAgent?.lat || !centerAgent?.lng) return;
+    const centerAgent = selected || agents.find((a) => a.status === "Live" && isValidLatLng(a.lat, a.lng)) || agents.find((a) => isValidLatLng(a.lat, a.lng));
+    if (!centerAgent || !isValidLatLng(centerAgent.lat, centerAgent.lng)) return;
 
     fetchNearbyFamousPlaces(centerAgent.lat, centerAgent.lng, 10000).then((places) => {
       if (!placesLayerRef.current) return;
@@ -292,16 +320,19 @@ function AgentMap({ agents, selected, onSelect, mapType, setMapType }) {
     const map = leafletRef.current;
     if (!map) return;
 
-    // Remove stale markers
+    // Remove stale markers or markers for agents that no longer have valid coordinates
     Object.keys(markersRef.current).forEach((id) => {
-      if (!agents.find((a) => String(a.id) === id)) {
+      const found = agents.find((a) => String(a.id) === id);
+      if (!found || !isValidLatLng(found.lat, found.lng)) {
         map.removeLayer(markersRef.current[id]);
         delete markersRef.current[id];
       }
     });
 
-    // Add / update markers
+    // Add / update markers for agents with valid coordinates
     agents.forEach((agent) => {
+      if (!isValidLatLng(agent.lat, agent.lng)) return;
+
       const isSelected = selected?.id === agent.id;
       const icon       = makeIcon(agent.name, agent.status === "Live", isSelected, agent.areaName);
       const key        = String(agent.id);
@@ -309,9 +340,13 @@ function AgentMap({ agents, selected, onSelect, mapType, setMapType }) {
 
       if (markersRef.current[key]) {
         // Update existing marker position, icon and popup content
-        markersRef.current[key].setLatLng(latLng);
-        markersRef.current[key].setIcon(icon);
-        markersRef.current[key].setPopupContent(popupHtml(agent));
+        const marker = markersRef.current[key];
+        const curLatLng = marker.getLatLng();
+        if (curLatLng.lat !== agent.lat || curLatLng.lng !== agent.lng) {
+          marker.setLatLng(latLng);
+        }
+        marker.setIcon(icon);
+        marker.setPopupContent(popupHtml(agent));
       } else {
         const m = L.marker(latLng, { icon })
           .bindPopup(popupHtml(agent), {
@@ -331,11 +366,11 @@ function AgentMap({ agents, selected, onSelect, mapType, setMapType }) {
   // Fly to selected agent
   useEffect(() => {
     const map = leafletRef.current;
-    if (!map || !selected) return;
+    if (!map || !selected || !isValidLatLng(selected.lat, selected.lng)) return;
     map.flyTo([selected.lat, selected.lng], 15, { duration: 0.8, easeLinearity: 0.5 });
     const m = markersRef.current[String(selected.id)];
     if (m) setTimeout(() => m.openPopup(), 900);
-  }, [selected]);
+  }, [selected?.id, selected?.lat, selected?.lng]);
 
   return (
     <div className="relative w-full h-full rounded-[inherit] overflow-hidden">
@@ -402,6 +437,7 @@ export default function LiveLocationsPage() {
 
   const handleManualRefresh = () => {
     refetchLive();
+    refetchAgents();
     setTimeLeft(30);
   };
 
@@ -437,19 +473,53 @@ export default function LiveLocationsPage() {
     ? allAgents.filter(a => String(a.firm_id) === String(selectedFirmId))
     : allAgents;
 
-  const agents = filteredFirmAgents.map((agent) => {
+  // Merge all agents from agentsData and liveLocations so no active salesman is omitted
+  const agentMap = new Map();
+  filteredFirmAgents.forEach((a) => {
+    agentMap.set(String(a.id), a);
+  });
+  liveLocations.forEach((l) => {
+    const aid = String(l.agent_id || l.id);
+    if (!agentMap.has(aid)) {
+      if (!selectedFirmId || String(l.firm_id) === String(selectedFirmId)) {
+        agentMap.set(aid, {
+          id: l.agent_id || l.id,
+          firm_id: l.firm_id,
+          branch_id: l.branch_id,
+          vertical_id: l.vertical_id,
+          name: l.name,
+          mobile: l.mobile,
+          duty_status: l.duty_status,
+          User: { name: l.name, mobile: l.mobile },
+        });
+      }
+    }
+  });
+
+  const mergedAgents = Array.from(agentMap.values());
+
+  const agents = mergedAgents.map((agent) => {
     const live = liveLocations.find(
       (l) => String(l.agent_id) === String(agent.id) || String(l.id) === String(agent.id)
     );
     const resolvedVertical = verticals.find((v) => Number(v.id) === Number(agent.vertical_id))?.name;
     const resolvedArea = resolvedAreas[agent.id] || "";
     const rawLoc = live?.address || live?.location || agent.location;
+    const parsedLat = live?.latitude !== undefined && live?.latitude !== null
+      ? Number(live.latitude)
+      : (live?.lat !== undefined ? Number(live.lat) : (agent.lat !== undefined ? Number(agent.lat) : null));
+    const parsedLng = live?.longitude !== undefined && live?.longitude !== null
+      ? Number(live.longitude)
+      : (live?.lng !== undefined ? Number(live.lng) : (agent.lng !== undefined ? Number(agent.lng) : null));
+    const hasCoords = isValidLatLng(parsedLat, parsedLng);
+
     return {
       ...agent,
       name:          agent.User?.name    || agent.name  || live?.name || "Agent " + agent.id,
       status:        (live ? (live.is_live || live.status === "live") : (agent.duty_status === "on" || agent.is_on_duty)) ? "Live" : "Offline",
-      lat:           Number(live?.latitude  || live?.lat  || agent.lat  || 26.856),
-      lng:           Number(live?.longitude || live?.lng  || agent.lng  || 80.946),
+      lat:           hasCoords ? parsedLat : null,
+      lng:           hasCoords ? parsedLng : null,
+      hasValidLocation: hasCoords,
       location:      rawLoc && rawLoc !== "Unknown" ? rawLoc : (resolvedArea || "Unknown"),
       areaName:      live?.area_name || agent.area_name || resolvedArea || "",
       battery:       Number(live?.battery || agent.battery || 0),
@@ -466,7 +536,7 @@ export default function LiveLocationsPage() {
 
   // Automatically reverse-geocode missing area names for agents
   useEffect(() => {
-    filteredFirmAgents.forEach((agent) => {
+    mergedAgents.forEach((agent) => {
       const live = liveLocations.find(
         (l) => String(l.agent_id) === String(agent.id) || String(l.id) === String(agent.id)
       );
@@ -474,7 +544,7 @@ export default function LiveLocationsPage() {
       const lng = Number(live?.longitude || live?.lng || agent.lng);
       const hasArea = live?.area_name || agent.area_name;
 
-      if (!hasArea && !resolvedAreas[agent.id] && lat && lng) {
+      if (!hasArea && !resolvedAreas[agent.id] && isValidLatLng(lat, lng)) {
         getExactAreaName(lat, lng).then((name) => {
           if (name) {
             setResolvedAreas((prev) => (prev[agent.id] === name ? prev : { ...prev, [agent.id]: name }));
@@ -510,12 +580,23 @@ export default function LiveLocationsPage() {
 
   const [selected, setSelected] = useState(null);
 
-  // Auto-deselect agent if they are filtered out of the current vertical selection
+  // Auto-deselect or update selected agent when live locations update
   useEffect(() => {
-    if (selected && !filteredAgents.some((a) => a.id === selected.id)) {
-      setSelected(null);
+    if (selected) {
+      const updated = filteredAgents.find((a) => String(a.id) === String(selected.id));
+      if (!updated) {
+        setSelected(null);
+      } else if (
+        updated.lat !== selected.lat ||
+        updated.lng !== selected.lng ||
+        updated.status !== selected.status ||
+        updated.areaName !== selected.areaName ||
+        updated.battery !== selected.battery
+      ) {
+        setSelected(updated);
+      }
     }
-  }, [selectedVertical, filteredAgents, selected]);
+  }, [filteredAgents, selected]);
 
   const loading     = liveLoading || agentsLoading;
   const filteredOnDutyCount = filteredAgents.filter((a) => a.status === "Live").length;
@@ -724,7 +805,7 @@ export default function LiveLocationsPage() {
 
               <div className="mt-2 flex items-center gap-1 text-[10px] text-slate-400 font-medium">
                 <MapPin size={10} className="shrink-0 text-brand-400" />
-                <span>{agent.lat.toFixed(5)}, {agent.lng.toFixed(5)}</span>
+                <span>{agent.hasValidLocation && agent.lat != null ? `${Number(agent.lat).toFixed(5)}, ${Number(agent.lng).toFixed(5)}` : "No GPS signal"}</span>
               </div>
 
               <div className="mt-2 flex items-center justify-between text-xs text-slate-500">
