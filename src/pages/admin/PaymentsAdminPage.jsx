@@ -2,33 +2,33 @@ import { useState, useMemo } from "react";
 import { motion } from "framer-motion";
 import { RefreshCw, Filter, Download } from "lucide-react";
 import { Panel, Input, Select } from "../../components/ui/index.jsx";
-import { reportsApi, firmsApi, agentsApi } from "../../api/resources";
+import { reportsApi, firmsApi, agentsApi, verticalsApi } from "../../api/resources";
 import { useApi } from "../../api/hooks";
-import * as XLSX from "xlsx";
+import XLSX from "xlsx-js-style";
 
 const today = new Date().toISOString().slice(0, 10);
 const monthStart = today.slice(0, 8) + "01";
 
-// Format Date safely without timezone shifting
+// Format Date as DD-MM-YY safely without timezone shifting
 const formatDate = (dateStr) => {
   if (!dateStr) return "—";
   try {
-    const isoMatch = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    const isoMatch = String(dateStr).match(/^(\d{4})-(\d{2})-(\d{2})/);
     if (isoMatch) {
-      return `${isoMatch[3]}-${isoMatch[2]}-${isoMatch[1]}`;
+      return `${isoMatch[3]}-${isoMatch[2]}-${isoMatch[1].slice(-2)}`;
     }
-    const dmyMatch = dateStr.match(/^(\d{2})-(\d{2})-(\d{4})/);
+    const dmyMatch = String(dateStr).match(/^(\d{2})-(\d{2})-(\d{4})/);
     if (dmyMatch) {
-      return dateStr;
+      return `${dmyMatch[1]}-${dmyMatch[2]}-${dmyMatch[3].slice(-2)}`;
     }
     const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return dateStr;
+    if (isNaN(d.getTime())) return String(dateStr);
     const day = String(d.getDate()).padStart(2, "0");
     const month = String(d.getMonth() + 1).padStart(2, "0");
-    const year = d.getFullYear();
+    const year = String(d.getFullYear()).slice(-2);
     return `${day}-${month}-${year}`;
   } catch (e) {
-    return dateStr;
+    return String(dateStr);
   }
 };
 
@@ -42,6 +42,12 @@ const formatAmount = (val) => {
   }).format(num);
 };
 
+const formatWhole = (val) => {
+  const num = Number(val);
+  if (isNaN(num)) return "0";
+  return String(Math.round(num * 100) / 100);
+};
+
 export default function PaymentsAdminPage() {
   const [firmId, setFirmId] = useState("");
   const [agentId, setAgentId] = useState("");
@@ -51,8 +57,36 @@ export default function PaymentsAdminPage() {
 
   const { data: firmsData } = useApi(() => firmsApi.list({ limit: 100 }), []);
   const { data: agentsData } = useApi(() => agentsApi.list({ limit: 100 }), []);
+  const { data: verticalsData } = useApi(() => verticalsApi.list(), []);
   const firms = Array.isArray(firmsData) ? firmsData : firmsData?.rows || [];
   const agents = Array.isArray(agentsData) ? agentsData : agentsData?.rows || [];
+  const verticals = Array.isArray(verticalsData) ? verticalsData : verticalsData?.rows || [];
+
+  const verticalLookup = useMemo(() => {
+    const byId = {};
+    verticals.forEach((v) => {
+      if (v?.id != null && v?.name) byId[String(v.id)] = v.name;
+    });
+
+    const byAgentId = {};
+    const byAgentName = {};
+    agents.forEach((a) => {
+      const vName =
+        (Array.isArray(a.Verticals) && a.Verticals.length > 0
+          ? a.Verticals.map((v) => v.name).join(", ")
+          : null) ||
+        byId[String(a.vertical_id)] ||
+        a.vertical_name ||
+        a.vertical ||
+        "";
+      if (!vName) return;
+      if (a.id != null) byAgentId[String(a.id)] = vName;
+      const aName = (a.User?.name || a.name || "").trim().toLowerCase();
+      if (aName) byAgentName[aName] = vName;
+    });
+
+    return { byId, byAgentId, byAgentName };
+  }, [verticals, agents]);
 
   const buildParams = () => {
     const p = { from_date: fromDate, to_date: toDate };
@@ -68,69 +102,128 @@ export default function PaymentsAdminPage() {
 
   const rawRows = data?.rows || [];
 
-  // Filter out any records where no payment has been collected/received (Paid <= 0)
-  // and format fields to match: Order # | Vendor / Party | GSTIN | Date | Total | Paid | Outstanding | Firm
+  // Normalize rows to match report format:
+  // SN | VERTICAL | DATE | PARTY NAME | ROUTE | DSR NAME | SALE | CASH | A/C | BALANCE | TOTAL
   const rows = useMemo(() => {
     return rawRows
       .map((row, idx) => {
-        const paidVal = Number(
-          row.paid != null
-            ? row.paid
-            : Number(row.cash || 0) + Number(row.ac_amount || 0)
+        const payMethodLower = String(row.pay_method || row.payment_mode || "").toLowerCase();
+
+        let cashVal =
+          row.cash != null
+            ? Number(row.cash || 0)
+            : row.paid != null && payMethodLower === "cash"
+            ? Number(row.paid || 0)
+            : 0;
+
+        let acVal =
+          row.ac_amount != null
+            ? Number(row.ac_amount || 0)
+            : row.ac != null
+            ? Number(row.ac || 0)
+            : row.account != null
+            ? Number(row.account || 0)
+            : row.paid != null && payMethodLower !== "cash"
+            ? Number(row.paid || 0)
+            : 0;
+
+        const paidFromRow = Number(row.paid ?? 0);
+        const collectedVal = cashVal + acVal > 0 ? cashVal + acVal : paidFromRow;
+        if (cashVal === 0 && acVal === 0 && collectedVal > 0) {
+          if (payMethodLower === "cash") cashVal = collectedVal;
+          else acVal = collectedVal;
+        }
+
+        const saleVal = Number(
+          row.sale ??
+            row.sale_amount ??
+            row.order_total ??
+            row.total_amount ??
+            row.order_value ??
+            (row.paid != null && row.total != null
+              ? row.total
+              : row.total != null && Number(row.total) >= collectedVal
+              ? row.total
+              : collectedVal)
         );
-        const totalVal = Number(row.total != null ? row.total : paidVal);
-        const outstandingVal = Number(
-          row.outstanding != null
-            ? row.outstanding
-            : Math.max(0, totalVal - paidVal)
+
+        const balanceVal = Number(
+          row.balance ??
+            row.remaining_balance ??
+            row.outstanding ??
+            row.outstanding_amount ??
+            row.pending_amount ??
+            Math.max(0, saleVal - collectedVal)
         );
+
+        const dsrName =
+          row.dsr_name ||
+          row.salesman ||
+          row.salesman_name ||
+          row.agent_name ||
+          row.Agent?.User?.name ||
+          "";
+
+        const verticalName =
+          row.vertical ||
+          row.vertical_name ||
+          row.Vertical?.name ||
+          verticalLookup.byId[String(row.vertical_id)] ||
+          verticalLookup.byAgentId[String(row.agent_id)] ||
+          verticalLookup.byAgentName[String(dsrName).trim().toLowerCase()] ||
+          "";
+
+        const partyName = row.party_name || row.party || row.vendor || "—";
+        const routeName = row.route || row.route_name || row.party_route || row.area || "";
+        const dateVal = row.date || row.collection_date || row.payment_date || row.order_date;
         const orderNum =
           row.order_number ||
           (row.order_type === "Purchase"
             ? `PO-${String(idx + 1).padStart(4, "0")}`
             : `SO-${String(idx + 1).padStart(4, "0")}`);
-        const vendorOrParty = row.vendor || row.party_name || "—";
-        const gstin = row.gstin || row.vendor_gstin || "";
-        const firmName = row.firm || row.firm_name || "—";
-        const dateVal = row.date || row.collection_date || row.order_date;
 
         return {
           ...row,
           order_number: orderNum,
-          vendor: vendorOrParty,
-          party_name: vendorOrParty,
-          gstin: gstin,
+          vertical: verticalName,
           date: dateVal,
-          total: totalVal,
-          paid: paidVal,
-          outstanding: outstandingVal,
-          firm: firmName,
+          party_name: partyName,
+          route: routeName,
+          dsr_name: dsrName,
+          sale: saleVal,
+          cash: cashVal,
+          ac_amount: acVal,
+          balance: balanceVal,
+          collected_total: collectedVal,
+          paid: collectedVal,
           order_type: row.order_type || (orderNum.startsWith("PO-") ? "Purchase" : "Sales"),
         };
       })
       .filter((row) => {
-        // Only display records whose payment is collected or received (Paid > 0)
-        if (Number(row.paid || 0) <= 0) return false;
+        if (Number(row.collected_total || 0) <= 0) return false;
         if (orderType === "sales" && row.order_type === "Purchase") return false;
         if (orderType === "purchase" && row.order_type === "Sales") return false;
         return true;
       });
-  }, [rawRows, orderType]);
+  }, [rawRows, orderType, verticalLookup]);
 
   // Dynamic summary calculated strictly from collected payments
   const summary = useMemo(() => {
-    let totalPaid = 0;
-    let totalOutstanding = 0;
-    let totalOrderValue = 0;
+    let totalSale = 0;
+    let totalCash = 0;
+    let totalAc = 0;
+    let grandTotal = 0;
     rows.forEach((r) => {
-      totalPaid += Number(r.paid || 0);
-      totalOutstanding += Number(r.outstanding || 0);
-      totalOrderValue += Number(r.total || 0);
+      totalSale += Number(r.sale || 0);
+      totalCash += Number(r.cash || 0);
+      totalAc += Number(r.ac_amount || 0);
+      grandTotal += Number(r.collected_total || 0);
     });
     return {
-      total_paid: totalPaid,
-      total_outstanding: totalOutstanding,
-      total_order_value: totalOrderValue,
+      total_sale: totalSale,
+      total_cash: totalCash,
+      total_ac: totalAc,
+      grand_total: grandTotal,
     };
   }, [rows]);
 
@@ -155,61 +248,300 @@ export default function PaymentsAdminPage() {
     const selectedFirm = firms.find((f) => String(f.id) === String(firmId));
     const selectedAgent = agents.find((a) => String(a.id) === String(agentId));
 
-    // Headers exactly as attached Excel format:
-    // Order # | Vendor | GSTIN | Date | Total | Paid | Outstanding | Firm
     const headerRow = [
-      "Order #",
-      "Vendor",
-      "GSTIN",
-      "Date",
-      "Total",
-      "Paid",
-      "Outstanding",
-      "Firm",
+      "SN",
+      "VERTICAL",
+      "DATE",
+      "PARTY NAME",
+      "ROUTE",
+      "DSR NAME",
+      "SALE",
+      "CASH",
+      "A/C",
+      "BALANCE",
+      "TOTAL",
     ];
 
-    const sheetData = [];
-    sheetData.push(headerRow);
+    const thin = { style: "thin", color: { rgb: "000000" } };
+    const medium = { style: "medium", color: { rgb: "000000" } };
+    const baseFont = { name: "Calibri", sz: 11, color: { rgb: "000000" } };
+    const boldFont = { ...baseFont, bold: true };
+    const inrFormat = '"₹ "#,##0.00';
 
-    rows.forEach((row) => {
-      const rowData = [
-        row.order_number || "-",
-        row.vendor || row.party_name || "—",
-        row.gstin || "",
-        formatDate(row.date),
-        Number(row.total || 0),
-        Number(row.paid || 0),
-        Number(row.outstanding || 0),
-        row.firm || "",
-      ];
-      sheetData.push(rowData);
+    const worksheet = {};
+    const setCell = (r, c, cell) => {
+      const ref = XLSX.utils.encode_cell({ r, c });
+      worksheet[ref] = cell;
+    };
+
+    // Row 2 (r = 1): Header row A2:K2
+    headerRow.forEach((title, c) => {
+      setCell(1, c, {
+        v: title,
+        t: "s",
+        s: {
+          font: boldFont,
+          alignment: { horizontal: "center", vertical: "center" },
+          border: {
+            top: medium,
+            bottom: medium,
+            left: c === 0 ? medium : thin,
+            right: c === 10 ? medium : thin,
+          },
+        },
+      });
     });
 
-    // Summary totals row
-    sheetData.push([
-      "TOTAL",
-      "",
-      "",
-      "",
-      Number(summary.total_order_value || 0),
-      Number(summary.total_paid || 0),
-      Number(summary.total_outstanding || 0),
-      "",
-    ]);
+    // Data rows starting at Row 3 (r = 2)
+    const lastDataRowIdx = 1 + rows.length; // 0-based
+    rows.forEach((row, idx) => {
+      const r = 2 + idx;
+      const isLastData = idx === rows.length - 1;
+      const rowBorder = (c) => ({
+        top: thin,
+        bottom: isLastData ? medium : thin,
+        left: c === 0 ? medium : thin,
+        right: c === 10 ? medium : thin,
+      });
 
-    const worksheet = XLSX.utils.aoa_to_sheet(sheetData);
+      setCell(r, 0, {
+        v: idx + 1,
+        t: "n",
+        s: {
+          font: baseFont,
+          alignment: { horizontal: "right", vertical: "center" },
+          border: rowBorder(0),
+        },
+      });
+      setCell(r, 1, {
+        v: row.vertical ? String(row.vertical).toUpperCase() : "",
+        t: "s",
+        s: {
+          font: baseFont,
+          alignment: { horizontal: "left", vertical: "center" },
+          border: rowBorder(1),
+        },
+      });
+      setCell(r, 2, {
+        v: formatDate(row.date),
+        t: "s",
+        s: {
+          font: baseFont,
+          alignment: { horizontal: "center", vertical: "center" },
+          border: rowBorder(2),
+        },
+      });
+      setCell(r, 3, {
+        v: row.party_name ? String(row.party_name).toUpperCase() : "",
+        t: "s",
+        s: {
+          font: baseFont,
+          alignment: { horizontal: "left", vertical: "center" },
+          border: rowBorder(3),
+        },
+      });
+      setCell(r, 4, {
+        v: row.route ? String(row.route).toUpperCase() : "",
+        t: "s",
+        s: {
+          font: baseFont,
+          alignment: { horizontal: "left", vertical: "center" },
+          border: rowBorder(4),
+        },
+      });
+      setCell(r, 5, {
+        v: row.dsr_name ? String(row.dsr_name).toUpperCase() : "",
+        t: "s",
+        s: {
+          font: baseFont,
+          alignment: { horizontal: "left", vertical: "center" },
+          border: rowBorder(5),
+        },
+      });
+      setCell(r, 6, {
+        v: Number(row.sale || 0),
+        t: "n",
+        z: inrFormat,
+        s: {
+          font: baseFont,
+          alignment: { horizontal: "right", vertical: "center" },
+          border: rowBorder(6),
+        },
+      });
+      setCell(r, 7, row.cash > 0
+        ? {
+            v: Number(row.cash),
+            t: "n",
+            s: {
+              font: baseFont,
+              alignment: { horizontal: "right", vertical: "center" },
+              border: rowBorder(7),
+            },
+          }
+        : {
+            v: "",
+            t: "s",
+            s: { font: baseFont, border: rowBorder(7) },
+          });
+      setCell(r, 8, row.ac_amount > 0
+        ? {
+            v: Number(row.ac_amount),
+            t: "n",
+            s: {
+              font: baseFont,
+              alignment: { horizontal: "right", vertical: "center" },
+              border: rowBorder(8),
+            },
+          }
+        : {
+            v: "",
+            t: "s",
+            s: { font: baseFont, border: rowBorder(8) },
+          });
+      setCell(r, 9, {
+        v: Number(row.balance || 0),
+        t: "n",
+        s: {
+          font: baseFont,
+          alignment: { horizontal: "right", vertical: "center" },
+          border: rowBorder(9),
+        },
+      });
+      setCell(r, 10, {
+        v: Number(row.collected_total || 0),
+        t: "n",
+        s: {
+          font: baseFont,
+          alignment: { horizontal: "right", vertical: "center" },
+          border: rowBorder(10),
+        },
+      });
+    });
 
-    // Set column widths matching Excel format
-    worksheet["!cols"] = [
-      { wch: 22 }, // Order #
-      { wch: 32 }, // Vendor
-      { wch: 18 }, // GSTIN
-      { wch: 14 }, // Date
-      { wch: 16 }, // Total
-      { wch: 14 }, // Paid
-      { wch: 16 }, // Outstanding
-      { wch: 30 }, // Firm
+    // Totals Row directly below data (1-based Excel row = totalRowExcel)
+    const totalRowIdx = 2 + rows.length;
+    const totalRowExcel = totalRowIdx + 1;
+    const lastDataExcel = lastDataRowIdx + 1;
+
+    setCell(totalRowIdx, 6, {
+      v: Number(summary.total_sale || 0),
+      t: "n",
+      f: `SUM(G3:G${lastDataExcel})`,
+      z: inrFormat,
+      s: {
+        font: boldFont,
+        alignment: { horizontal: "right", vertical: "center" },
+        border: { top: medium, bottom: medium, left: medium, right: thin },
+      },
+    });
+    setCell(totalRowIdx, 7, {
+      v: Number(summary.total_cash || 0),
+      t: "n",
+      f: `SUM(H3:H${lastDataExcel})`,
+      z: inrFormat,
+      s: {
+        font: boldFont,
+        alignment: { horizontal: "right", vertical: "center" },
+        border: { top: medium, bottom: medium, left: thin, right: thin },
+      },
+    });
+    setCell(totalRowIdx, 8, {
+      v: Number(summary.total_ac || 0),
+      t: "n",
+      f: `SUM(I3:I${lastDataExcel})`,
+      z: inrFormat,
+      s: {
+        font: boldFont,
+        alignment: { horizontal: "right", vertical: "center" },
+        border: { top: medium, bottom: medium, left: thin, right: thin },
+      },
+    });
+    setCell(totalRowIdx, 9, {
+      v: "",
+      t: "s",
+      s: {
+        font: boldFont,
+        border: { top: medium, bottom: medium, left: thin, right: thin },
+      },
+    });
+    setCell(totalRowIdx, 10, {
+      v: Number(summary.grand_total || 0),
+      t: "n",
+      f: `SUM(K3:K${lastDataExcel})`,
+      s: {
+        font: boldFont,
+        alignment: { horizontal: "right", vertical: "center" },
+        border: { top: medium, bottom: medium, left: thin, right: medium },
+      },
+    });
+
+    // Right-side summary box at M3:N5 (r = 2, 3, 4; c = 12, 13)
+    const summaryBoxRows = [
+      { label: "CASH", val: Number(summary.total_cash || 0), formula: `H${totalRowExcel}` },
+      { label: "ACCOUNT", val: Number(summary.total_ac || 0), formula: `I${totalRowExcel}` },
+      { label: "TOTAL", val: Number(summary.grand_total || 0), formula: `K${totalRowExcel}` },
     ];
+
+    summaryBoxRows.forEach((item, i) => {
+      const r = 2 + i;
+      const isTop = i === 0;
+      const isBottom = i === summaryBoxRows.length - 1;
+      setCell(r, 12, {
+        v: item.label,
+        t: "s",
+        s: {
+          font: baseFont,
+          alignment: { horizontal: "left", vertical: "center" },
+          border: {
+            top: isTop ? medium : thin,
+            bottom: isBottom ? medium : thin,
+            left: medium,
+            right: thin,
+          },
+        },
+      });
+      setCell(r, 13, {
+        v: item.val,
+        t: "n",
+        f: item.formula,
+        z: inrFormat,
+        s: {
+          font: isBottom ? boldFont : baseFont,
+          alignment: { horizontal: "right", vertical: "center" },
+          border: {
+            top: isTop ? medium : thin,
+            bottom: isBottom ? medium : thin,
+            left: thin,
+            right: medium,
+          },
+        },
+      });
+    });
+
+    const maxRowIdx = Math.max(totalRowIdx, 4);
+    worksheet["!ref"] = XLSX.utils.encode_range({
+      s: { r: 0, c: 0 },
+      e: { r: maxRowIdx, c: 13 },
+    });
+
+    worksheet["!cols"] = [
+      { wch: 7 },  // SN
+      { wch: 12 }, // VERTICAL
+      { wch: 11 }, // DATE
+      { wch: 24 }, // PARTY NAME
+      { wch: 16 }, // ROUTE
+      { wch: 16 }, // DSR NAME
+      { wch: 16 }, // SALE
+      { wch: 14 }, // CASH
+      { wch: 14 }, // A/C
+      { wch: 12 }, // BALANCE
+      { wch: 12 }, // TOTAL
+      { wch: 6 },  // Spacer L
+      { wch: 12 }, // CASH / ACCOUNT / TOTAL label
+      { wch: 16 }, // Summary value
+    ];
+
+    worksheet["!rows"] = [{ hpt: 18 }, { hpt: 22 }];
 
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Payment Records");
@@ -254,29 +586,37 @@ export default function PaymentsAdminPage() {
         </div>
       </div>
 
-      <div className="grid gap-4 sm:grid-cols-3">
-        <div className="card bg-emerald-50 border border-emerald-100 shadow-sm">
-          <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-600">
-            Total Paid / Collected
+      <div className="grid gap-4 sm:grid-cols-4">
+        <div className="card bg-slate-50 border border-slate-200 shadow-sm">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            Total Sale
           </p>
-          <p className="text-2xl font-display font-bold text-emerald-700 mt-1">
-            {formatAmount(summary.total_paid)}
+          <p className="text-2xl font-display font-bold text-slate-800 mt-1">
+            ₹ {formatAmount(summary.total_sale)}
           </p>
         </div>
-        <div className="card bg-rose-50 border border-rose-100 shadow-sm">
-          <p className="text-[11px] font-bold uppercase tracking-wider text-rose-600">
-            Total Outstanding
+        <div className="card bg-emerald-50 border border-emerald-100 shadow-sm">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-600">
+            Cash Collection
           </p>
-          <p className="text-2xl font-display font-bold text-rose-700 mt-1">
-            {formatAmount(summary.total_outstanding)}
+          <p className="text-2xl font-display font-bold text-emerald-700 mt-1">
+            ₹ {formatAmount(summary.total_cash)}
+          </p>
+        </div>
+        <div className="card bg-blue-50 border border-blue-100 shadow-sm">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-blue-600">
+            Account (A/C) Collection
+          </p>
+          <p className="text-2xl font-display font-bold text-blue-700 mt-1">
+            ₹ {formatAmount(summary.total_ac)}
           </p>
         </div>
         <div className="card bg-brand-50 border border-brand-100 shadow-sm">
           <p className="text-[11px] font-bold uppercase tracking-wider text-brand-600">
-            Total Order Value
+            Total Collected
           </p>
           <p className="text-2xl font-display font-bold text-brand-700 mt-1">
-            {formatAmount(summary.total_order_value)}
+            ₹ {formatAmount(summary.grand_total)}
           </p>
         </div>
       </div>
@@ -309,52 +649,78 @@ export default function PaymentsAdminPage() {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th className="text-left w-44">Order #</th>
-                  <th className="text-left">Vendor</th>
-                  <th className="text-left w-36">GSTIN</th>
-                  <th className="text-left w-28">Date</th>
-                  <th className="text-right w-32">Total</th>
-                  <th className="text-right w-32">Paid</th>
-                  <th className="text-right w-32">Outstanding</th>
-                  <th className="text-left w-48">Firm</th>
+                  <th className="text-left w-12">SN</th>
+                  <th className="text-left">VERTICAL</th>
+                  <th className="text-left w-24">DATE</th>
+                  <th className="text-left">PARTY NAME</th>
+                  <th className="text-left">ROUTE</th>
+                  <th className="text-left">DSR NAME</th>
+                  <th className="text-right w-32">SALE</th>
+                  <th className="text-right w-28">CASH</th>
+                  <th className="text-right w-28">A/C</th>
+                  <th className="text-right w-28">BALANCE</th>
+                  <th className="text-right w-28">TOTAL</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-50 bg-white">
-                {rows.map((row, index) => {
-                  const totalVal = Number(row.total || 0);
-                  const paidVal = Number(row.paid || 0);
-                  const outstandingVal = Number(row.outstanding || 0);
-
-                  return (
-                    <tr key={row.id || row.order_number || index}>
-                      <td className="text-left font-mono font-semibold text-brand-700 text-xs whitespace-nowrap">
-                        {row.order_number || "—"}
-                      </td>
-                      <td className="text-left font-medium text-slate-800">
-                        {row.vendor || row.party_name || "—"}
-                      </td>
-                      <td className="text-left font-mono text-xs text-slate-500">
-                        {row.gstin || "—"}
-                      </td>
-                      <td className="text-left whitespace-nowrap text-xs text-slate-600">
-                        {formatDate(row.date)}
-                      </td>
-                      <td className="text-right font-mono font-semibold text-slate-800">
-                        {formatAmount(totalVal)}
-                      </td>
-                      <td className="text-right font-mono font-semibold text-emerald-600">
-                        {formatAmount(paidVal)}
-                      </td>
-                      <td className="text-right font-mono font-semibold text-rose-600">
-                        {formatAmount(outstandingVal)}
-                      </td>
-                      <td className="text-left text-xs text-slate-600 whitespace-nowrap">
-                        {row.firm || "—"}
-                      </td>
-                    </tr>
-                  );
-                })}
+                {rows.map((row, index) => (
+                  <tr key={row.id || row.order_number || index}>
+                    <td className="text-left font-semibold text-slate-500">
+                      {index + 1}
+                    </td>
+                    <td className="text-left text-xs font-medium text-slate-600 uppercase">
+                      {row.vertical || "—"}
+                    </td>
+                    <td className="text-left whitespace-nowrap text-xs text-slate-600">
+                      {formatDate(row.date)}
+                    </td>
+                    <td className="text-left font-medium text-slate-800 uppercase">
+                      {row.party_name || "—"}
+                    </td>
+                    <td className="text-left text-xs text-slate-600 uppercase">
+                      {row.route || "—"}
+                    </td>
+                    <td className="text-left font-semibold text-slate-700 uppercase">
+                      {row.dsr_name || "—"}
+                    </td>
+                    <td className="text-right font-mono font-semibold text-slate-800 whitespace-nowrap">
+                      ₹ {formatAmount(row.sale)}
+                    </td>
+                    <td className="text-right font-mono font-semibold text-emerald-600">
+                      {row.cash > 0 ? formatWhole(row.cash) : ""}
+                    </td>
+                    <td className="text-right font-mono font-semibold text-blue-600">
+                      {row.ac_amount > 0 ? formatWhole(row.ac_amount) : ""}
+                    </td>
+                    <td className="text-right font-mono font-semibold text-rose-600">
+                      {formatWhole(row.balance)}
+                    </td>
+                    <td className="text-right font-mono font-bold text-brand-700">
+                      {formatWhole(row.collected_total)}
+                    </td>
+                  </tr>
+                ))}
               </tbody>
+              <tfoot>
+                <tr className="bg-slate-50 font-bold border-t-2 border-slate-200">
+                  <td colSpan={6} className="text-right text-xs uppercase text-slate-500">
+                    Total
+                  </td>
+                  <td className="text-right font-mono text-slate-900 whitespace-nowrap">
+                    ₹ {formatAmount(summary.total_sale)}
+                  </td>
+                  <td className="text-right font-mono text-emerald-700 whitespace-nowrap">
+                    ₹ {formatAmount(summary.total_cash)}
+                  </td>
+                  <td className="text-right font-mono text-blue-700 whitespace-nowrap">
+                    ₹ {formatAmount(summary.total_ac)}
+                  </td>
+                  <td />
+                  <td className="text-right font-mono text-brand-700">
+                    {formatWhole(summary.grand_total)}
+                  </td>
+                </tr>
+              </tfoot>
             </table>
           </div>
         )}
